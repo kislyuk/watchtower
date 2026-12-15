@@ -8,6 +8,7 @@ import os.path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -316,6 +317,49 @@ class TestPyCWL(unittest.TestCase):
             handler.flush()
 
         self.assertEqual(submit_batch.call_count, 2)
+
+    def test_records_logged_while_a_log_stream_is_created_are_kept(self):
+        client = boto3.client("logs", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x")
+        created, delivered = set(), {}
+        creating, release = threading.Event(), threading.Event()
+
+        def put_log_events(logStreamName, logEvents, **kwargs):
+            if logStreamName not in created:
+                error = {"Error": {"Code": "ResourceNotFoundException", "Message": "not found"}}
+                raise client.exceptions.ResourceNotFoundException(error, "PutLogEvents")
+            delivered.setdefault(logStreamName, []).extend(event["message"] for event in logEvents)
+            return {}
+
+        def create_log_stream(logStreamName, **kwargs):
+            if logStreamName == "first":
+                # Logged by the creating thread itself: must be dropped, not recurse.
+                logging.getLogger("first").error("recursive")
+                creating.set()
+                release.wait(timeout=10)
+            created.add(logStreamName)
+
+        # With queues, each stream is sent by its own thread, which creates the stream when it is missing.
+        handler = CloudWatchLogHandler(
+            log_stream_name="{logger_name}", send_interval=1, boto3_client=client, create_log_group=False
+        )
+        self.addCleanup(handler.close)
+        for name in "first", "second":
+            logger = logging.getLogger(name)
+            logger.addHandler(handler)
+            logger.propagate = False
+            self.addCleanup(logger.removeHandler, handler)
+
+        with mock.patch.object(client, "put_log_events", side_effect=put_log_events), mock.patch.object(
+            client, "create_log_stream", side_effect=create_log_stream
+        ):
+            logging.getLogger("first").error("before")
+            self.assertTrue(creating.wait(timeout=10))
+            # Logged while the thread sending the first stream creates it.
+            logging.getLogger("second").error("during")
+            release.set()
+            handler.flush()
+
+        self.assertEqual(delivered, {"first": ["before"], "second": ["during"]})
 
     def test_log_group_tagging(self):
         tags = {"tag1": "value1", "tag2": "value2"}
