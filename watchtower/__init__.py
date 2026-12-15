@@ -284,7 +284,18 @@ class CloudWatchLogHandler(logging.Handler):
     def _init_state(self):
         self.queues, self.sequence_tokens = {}, {}
         self.threads = []
-        self.creating_log_stream, self.shutting_down = False, False
+        self._thread_local = threading.local()
+        self.shutting_down = False
+
+    # While this is set, emit() drops every record so that the logs of our own CreateLogStream call don't recurse.
+    # Only the thread making that call can recurse, so the flag is kept per thread: other threads keep logging.
+    @property
+    def creating_log_stream(self) -> bool:
+        return getattr(self._thread_local, "creating_log_stream", False)
+
+    @creating_log_stream.setter
+    def creating_log_stream(self, value: bool) -> None:
+        self._thread_local.creating_log_stream = value
 
     def _paginate(self, boto3_paginator, *args, **kwargs):
         for page in boto3_paginator.paginate(*args, **kwargs):
