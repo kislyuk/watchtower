@@ -398,9 +398,8 @@ class CloudWatchLogHandler(logging.Handler):
                             # at this point, the first write to the new stream
                             # should not contain a sequence token at all.
                             kwargs.pop("sequenceToken", None)
-                        except ClientError as e2:
-                            # Make sure exception in CreateLogStream not exit
-                            # this thread but conitnue to retry
+                        except Exception as e2:
+                            # CreateLogStream can fail with a connection error, which is not a ClientError.
                             warnings.warn(
                                 f"Failed to create log stream {log_stream_name} when delivering logs: {e2}",
                                 WatchtowerWarning,
