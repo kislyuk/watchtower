@@ -11,11 +11,13 @@ import tempfile
 import time
 import unittest
 import uuid
+import warnings
 from datetime import datetime
 from unittest import mock
 
 import boto3
 import botocore.configloader
+import botocore.exceptions
 import yaml
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -332,6 +334,70 @@ class TestPyCWL(unittest.TestCase):
         tag_list_result = logs_client.list_tags_for_resource(resourceArn=log_group_arn)
 
         self.assertDictEqual(tag_list_result["tags"], tags)
+
+
+class TestStreamCreationErrors(unittest.TestCase):
+    def test_connection_error_while_creating_stream_keeps_sender_alive(self):
+        class ResourceNotFound(botocore.exceptions.ClientError):
+            pass
+
+        class OtherClientError(botocore.exceptions.ClientError):
+            pass
+
+        client = mock.MagicMock()
+        client.exceptions.ClientError = botocore.exceptions.ClientError
+        client.exceptions.ResourceNotFoundException = ResourceNotFound
+        client.exceptions.DataAlreadyAcceptedException = OtherClientError
+        client.exceptions.InvalidSequenceTokenException = OtherClientError
+        client.exceptions.OperationAbortedException = OtherClientError
+        client.exceptions.ResourceAlreadyExistsException = OtherClientError
+
+        created = False
+        create_calls = []
+        delivered = []
+
+        def put_log_events(logStreamName, logEvents, **_):
+            if not created:
+                raise ResourceNotFound(
+                    {"Error": {"Code": "ResourceNotFoundException", "Message": "stream does not exist"}}, "PutLogEvents"
+                )
+            delivered.extend(event["message"] for event in logEvents)
+            return {"nextSequenceToken": "token"}
+
+        def create_log_stream(**_):
+            nonlocal created
+            create_calls.append(1)
+            if len(create_calls) == 1:
+                raise botocore.exceptions.ConnectionClosedError(endpoint_url="https://logs.example.com")
+            created = True
+
+        client.put_log_events.side_effect = put_log_events
+        client.create_log_stream.side_effect = create_log_stream
+
+        handler = CloudWatchLogHandler(
+            log_group_name="group",
+            log_stream_name="stream",
+            boto3_client=client,
+            create_log_group=False,
+            use_queues=True,
+        )
+        # Keep a failing run from waiting the default 30 seconds for the dead stream's queue.
+        handler.FLUSH_TIMEOUT = 1
+        record = logging.LogRecord("test", logging.INFO, __file__, 0, "hello", (), None)
+
+        try:
+            handler.emit(record)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                handler.flush()
+
+            self.assertEqual(delivered, ["hello"])
+            self.assertEqual(len(create_calls), 2)
+            self.assertTrue(handler.threads[0].is_alive())
+            self.assertTrue(any("Failed to create log stream" in str(w.message) for w in caught))
+        finally:
+            if handler.threads and handler.threads[0].is_alive():
+                handler.close()
 
 
 if __name__ == "__main__":
