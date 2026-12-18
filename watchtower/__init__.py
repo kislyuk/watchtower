@@ -126,11 +126,12 @@ class CloudWatchLogFormatter(logging.Formatter):
 
     def format(self, message):
         if self.add_log_record_attrs:
-            msg = message.msg if isinstance(message.msg, Mapping) else {"msg": message.getMessage()}
+            # Build a new dict: the LogRecord and a dict passed as its message are shared with other handlers
+            msg = dict(message.msg) if isinstance(message.msg, Mapping) else {"msg": message.getMessage()}
             for field in self.add_log_record_attrs:
                 if field != "msg":
                     msg[field] = getattr(message, field)  # type: ignore
-            message.msg = msg
+            return json.dumps(msg, default=self.json_serialize_default)
         if isinstance(message.msg, Mapping):
             return json.dumps(message.msg, default=self.json_serialize_default)
         return super().format(message)
