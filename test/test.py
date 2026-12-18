@@ -302,6 +302,42 @@ class TestPyCWL(unittest.TestCase):
             json.dumps({"msg": "hello", "metadata": {"body": "b'abc'"}, "levelname": "CRITICAL"}),
         )
 
+    def test_formatter_does_not_change_record(self):
+        # The LogRecord is shared by every handler of the logger: add_log_record_attrs must not change it
+        logger = logging.getLogger("test_formatter_does_not_change_record")
+        logger.propagate = False
+        self.addCleanup(logger.handlers.clear)
+        for _ in range(2):
+            handler = CloudWatchLogHandler(use_queues=False, create_log_group=False, boto3_client=mock.Mock())
+            handler.formatter.add_log_record_attrs = ["levelname"]
+            logger.addHandler(handler)
+        seen = []
+
+        class ListHandler(logging.Handler):
+            def emit(self, record):
+                seen.append(record.getMessage())
+
+        logger.addHandler(ListHandler())
+        payload = {"msg": "hello"}
+        with mock.patch("watchtower.CloudWatchLogHandler._submit_batch") as submit_batch:
+            logger.critical("hello %s", "world")
+            logger.critical("plain")
+            logger.critical(payload)
+            try:
+                raise ValueError("boom")
+            except ValueError:
+                logger.exception("failed %d", 1)
+        self.assertEqual(seen, ["hello world", "plain", str({"msg": "hello"}), "failed 1"])
+        self.assertEqual(payload, {"msg": "hello"})
+        messages = [c.args[0][0]["message"] for c in submit_batch.call_args_list]
+        expected = [
+            json.dumps({"msg": "hello world", "levelname": "CRITICAL"}),
+            json.dumps({"msg": "plain", "levelname": "CRITICAL"}),
+            json.dumps({"msg": "hello", "levelname": "CRITICAL"}),
+            json.dumps({"msg": "failed 1", "levelname": "ERROR"}),
+        ]
+        self.assertEqual(messages, [m for m in expected for _ in range(2)])
+
     def test_unicode_logging(self):
         handler = CloudWatchLogHandler()
         logger = logging.getLogger("test_unicode")
