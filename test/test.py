@@ -5,6 +5,7 @@ import logging
 import logging.config
 import os
 import os.path
+import queue
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from unittest import mock
 import boto3
 import botocore.configloader
 import yaml
+from botocore.exceptions import ClientError
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -332,6 +334,52 @@ class TestPyCWL(unittest.TestCase):
         tag_list_result = logs_client.list_tags_for_resource(resourceArn=log_group_arn)
 
         self.assertDictEqual(tag_list_result["tags"], tags)
+
+    def test_submit_batch_warnings_include_stream_name(self):
+        cwl_client = mock.MagicMock()
+        cwl_client.exceptions.DataAlreadyAcceptedException = type("DataAlreadyAcceptedException", (Exception,), {})
+        cwl_client.exceptions.InvalidSequenceTokenException = type("InvalidSequenceTokenException", (Exception,), {})
+        cwl_client.exceptions.ResourceNotFoundException = type("ResourceNotFoundException", (Exception,), {})
+        handler = CloudWatchLogHandler(boto3_client=cwl_client, create_log_group=False, use_queues=False)
+        for stream_name in ("throttled-stream", "errored-stream", "rejected-stream"):
+            handler.sequence_tokens[stream_name] = None
+        batch = [{"timestamp": 1000, "message": "hello"}]
+
+        cwl_client.put_log_events.side_effect = ClientError(
+            {"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"}}, "PutLogEvents"
+        )
+        with self.assertWarns(WatchtowerWarning) as cm:
+            handler._submit_batch(batch, "throttled-stream", max_retries=1)
+        self.assertTrue(
+            all("throttled-stream" in str(w.message) for w in cm.warnings),
+            [str(w.message) for w in cm.warnings],
+        )
+
+        cwl_client.put_log_events.side_effect = RuntimeError("boom")
+        with self.assertWarns(WatchtowerWarning) as cm:
+            handler._submit_batch(batch, "errored-stream", max_retries=1)
+        self.assertTrue(
+            all("errored-stream" in str(w.message) for w in cm.warnings),
+            [str(w.message) for w in cm.warnings],
+        )
+
+        cwl_client.put_log_events.side_effect = None
+        cwl_client.put_log_events.return_value = {"rejectedLogEventsInfo": {"tooOldLogEventEndIndex": 1}}
+        with self.assertWarns(WatchtowerWarning) as cm:
+            handler._submit_batch(batch, "rejected-stream", max_retries=1)
+        self.assertIn("rejected-stream", str(cm.warning))
+
+    def test_close_timeout_warning_includes_stream_name(self):
+        cwl_client = mock.MagicMock()
+        handler = CloudWatchLogHandler(boto3_client=cwl_client, create_log_group=False, use_queues=True)
+        handler.FLUSH_TIMEOUT = 0
+        q: queue.Queue = queue.Queue()
+        q.put({"timestamp": 1000, "message": "stuck"})
+        handler.queues["stuck-stream"] = q
+
+        with self.assertWarns(WatchtowerWarning) as cm:
+            handler.close()
+        self.assertEqual(str(cm.warning), "Timed out while delivering logs to stream stuck-stream")
 
 
 if __name__ == "__main__":
