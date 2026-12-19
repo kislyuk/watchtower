@@ -408,13 +408,13 @@ class CloudWatchLogHandler(logging.Handler):
                         finally:
                             self.creating_log_stream = False
                 else:
-                    warnings.warn(f"Failed to deliver logs: {e}", WatchtowerWarning)
+                    warnings.warn(f"Failed to deliver logs to stream {log_stream_name}: {e}", WatchtowerWarning)
             except Exception as e:
-                warnings.warn(f"Failed to deliver logs: {e}", WatchtowerWarning)
+                warnings.warn(f"Failed to deliver logs to stream {log_stream_name}: {e}", WatchtowerWarning)
 
         # response can be None only when all retries have been exhausted
         if response is None or "rejectedLogEventsInfo" in response:
-            warnings.warn(f"Failed to deliver logs: {response}", WatchtowerWarning)
+            warnings.warn(f"Failed to deliver logs to stream {log_stream_name}: {response}", WatchtowerWarning)
         elif "nextSequenceToken" in response:
             # According to https://github.com/kislyuk/watchtower/issues/134, nextSequenceToken may sometimes be absent
             # from the response
@@ -532,11 +532,11 @@ class CloudWatchLogHandler(logging.Handler):
         self.shutting_down = True
         for q in self.queues.values():
             q.put(self.END)
-        for q in self.queues.values():
+        for stream_name, q in self.queues.items():
             with q.all_tasks_done:
                 q.all_tasks_done.wait_for(lambda: q.unfinished_tasks == 0, timeout=self.FLUSH_TIMEOUT)
             if not q.empty():
-                warnings.warn("Timed out while delivering logs", WatchtowerWarning)
+                warnings.warn(f"Timed out while delivering logs to stream {stream_name}", WatchtowerWarning)
         super().close()
 
     def __repr__(self):
